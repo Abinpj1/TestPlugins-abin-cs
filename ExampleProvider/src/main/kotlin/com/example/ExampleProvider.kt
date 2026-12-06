@@ -218,12 +218,12 @@ class CinejoyProvider : MainAPI() {
         subtitleCallback: (SubtitleFile) -> Unit,
         callback: (ExtractorLink) -> Unit,
     ): Boolean {
-        val parts = data.split("|")
-        if (parts.size < 4) return false
-        val mediaType = parts[0]
-        val id = parts[1]
-        val season = parts[2]
-        val ep = parts[3]
+        // The app may add the site address in front of our data, so search for the part we need
+        val m = Regex("""(movie|tv)\|(\d+)\|(\d*)\|(\d*)""").find(data) ?: return false
+        val mediaType = m.groupValues[1]
+        val id = m.groupValues[2]
+        val season = m.groupValues[3]
+        val ep = m.groupValues[4]
 
         val servers = getActiveServers()
         val found = AtomicBoolean(false)
