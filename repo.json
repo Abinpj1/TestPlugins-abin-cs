@@ -1,0 +1,8 @@
+{
+  "name": "My plugins",
+  "description": "Personal plugins",
+  "manifestVersion": 1,
+  "pluginLists": [
+    "https://raw.githubusercontent.com/Abinpj1/TestPlugins-abin-cs/builds/plugins.json"
+  ]
+}
