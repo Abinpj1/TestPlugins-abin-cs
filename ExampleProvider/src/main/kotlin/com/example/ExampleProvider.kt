@@ -135,8 +135,10 @@ class CinejoyProvider : MainAPI() {
     // ============================== Details ==============================
 
     override suspend fun load(url: String): LoadResponse? {
-        val type = url.substringBefore("/")
-        val id = url.substringAfter("/")
+        // The app may add the site address in front of our link, so find "movie/123" or "tv/123" inside it
+        val match = Regex("""(movie|tv)/(\d+)""").find(url) ?: return null
+        val type = match.groupValues[1]
+        val id = match.groupValues[2]
         val isTv = type == "tv"
 
         val details = tmdb("$type/$id") ?: return null
@@ -162,7 +164,7 @@ class CinejoyProvider : MainAPI() {
         }.trim()
 
         if (!isTv) {
-            return newMovieLoadResponse(title, url, TvType.Movie, "movie|$id||") {
+            return newMovieLoadResponse(title, "$type/$id", TvType.Movie, "movie|$id||") {
                 this.posterUrl = poster
                 this.backgroundPosterUrl = backdrop
                 this.plot = plotText
@@ -199,7 +201,7 @@ class CinejoyProvider : MainAPI() {
             }
         }
 
-        return newTvSeriesLoadResponse(title, url, TvType.TvSeries, episodes) {
+        return newTvSeriesLoadResponse(title, "$type/$id", TvType.TvSeries, episodes) {
             this.posterUrl = poster
             this.backgroundPosterUrl = backdrop
             this.plot = plotText
