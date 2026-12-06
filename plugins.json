@@ -1,0 +1,101 @@
+[
+    {
+        "fileHash": "sha256-fc45369da2de8c7a06fea4de7a03f511c5e71104e63008d970ac7187b49d3985",
+        "apiVersion": 1,
+        "repositoryUrl": "https://github.com/Abinpj1/TestPlugins-abin-cs",
+        "fileSize": 71379,
+        "status": 1,
+        "language": "en",
+        "authors": [
+            "Abinpj1"
+        ],
+        "tvTypes": [
+            "Movie",
+            "TvSeries"
+        ],
+        "version": 2,
+        "internalName": "Cinejoy",
+        "description": "Cinejoy movies and series",
+        "url": "https://raw.githubusercontent.com/Abinpj1/TestPlugins-abin-cs/builds/Cinejoy.cs3",
+        "name": "Cinejoy"
+    },
+    {
+        "fileHash": "sha256-b2f87a7bdedea1c49abd6d458c4fea24fc728c822976731de72d5598fa0714a4",
+        "apiVersion": 1,
+        "repositoryUrl": "https://github.com/Abinpj1/TestPlugins-abin-cs",
+        "fileSize": 50401,
+        "status": 1,
+        "language": "en",
+        "authors": [
+            "Abinpj1"
+        ],
+        "tvTypes": [
+            "Movie",
+            "TvSeries"
+        ],
+        "version": 1,
+        "internalName": "Flixer",
+        "description": "Flixer movies and series",
+        "url": "https://raw.githubusercontent.com/Abinpj1/TestPlugins-abin-cs/builds/Flixer.cs3",
+        "name": "Flixer"
+    },
+    {
+        "fileHash": "sha256-c088d6d811c450485b4ea794103f2e851e2da6203aa1fb35719406f96d6b4092",
+        "apiVersion": 1,
+        "repositoryUrl": "https://github.com/Abinpj1/TestPlugins-abin-cs",
+        "fileSize": 45575,
+        "status": 1,
+        "language": "en",
+        "authors": [
+            "Abinpj1"
+        ],
+        "tvTypes": [
+            "Movie",
+            "TvSeries"
+        ],
+        "version": 1,
+        "internalName": "Nepu",
+        "description": "Nepu movies and series",
+        "url": "https://raw.githubusercontent.com/Abinpj1/TestPlugins-abin-cs/builds/Nepu.cs3",
+        "name": "Nepu"
+    },
+    {
+        "fileHash": "sha256-9973b2ad0a4e5122c460127ec6f6f46b69bd7ab257c0a275a3182fea9ea6f5e7",
+        "apiVersion": 1,
+        "repositoryUrl": "https://github.com/Abinpj1/TestPlugins-abin-cs",
+        "fileSize": 35945,
+        "status": 1,
+        "language": "en",
+        "authors": [
+            "Abinpj1"
+        ],
+        "tvTypes": [
+            "NSFW"
+        ],
+        "version": 1,
+        "internalName": "Pornhub",
+        "description": "Pornhub videos",
+        "url": "https://raw.githubusercontent.com/Abinpj1/TestPlugins-abin-cs/builds/Pornhub.cs3",
+        "name": "Pornhub"
+    },
+    {
+        "fileHash": "sha256-94ac58e76b12a507f804329cb60951a08b59de8797184168945f4d3fc2d84b76",
+        "apiVersion": 1,
+        "repositoryUrl": "https://github.com/Abinpj1/TestPlugins-abin-cs",
+        "fileSize": 33265,
+        "status": 1,
+        "language": "en",
+        "authors": [
+            "Abinpj1"
+        ],
+        "tvTypes": [
+            "Movie",
+            "TvSeries"
+        ],
+        "version": 1,
+        "internalName": "Vidora",
+        "description": "Vidora movies and series",
+        "url": "https://raw.githubusercontent.com/Abinpj1/TestPlugins-abin-cs/builds/Vidora.cs3",
+        "name": "Vidora"
+    }
+]
