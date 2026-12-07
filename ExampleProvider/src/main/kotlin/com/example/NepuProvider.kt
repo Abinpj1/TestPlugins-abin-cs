@@ -56,6 +56,10 @@ class NepuProvider : MainAPI() {
     // Solves the Cloudflare check when the site asks for it
     private val cfKiller = CloudflareKiller()
 
+    // Short note about the last video search, shown in the app when nothing is found
+    @Volatile
+    private var lastDebug = ""
+
     private val refererHeaders: Map<String, String>
         get() = mapOf("Referer" to "$mainUrl/")
 
@@ -165,7 +169,7 @@ class NepuProvider : MainAPI() {
         Regex("""(?i)(?:Episode|Ep|E|Vol|Temporada)\.?\s*(\d+)""").find(text)?.groupValues?.get(1)?.toIntOrNull()
 
     override suspend fun load(url: String): LoadResponse? {
-        val doc = app.get(url, headers = refererHeaders, interceptor = cfKiller).document
+        val doc = org.jsoup.Jsoup.parse(app.get(url, headers = refererHeaders, interceptor = cfKiller).text, url)
 
         val sheader = doc.selectFirst("div.sheader, div.detail-content, .detail-header, .app-section")
         val title = sheader?.selectFirst("div.data > h1, div.caption h1, h1")?.text()?.takeIf { it.isNotBlank() }
@@ -229,7 +233,7 @@ class NepuProvider : MainAPI() {
                 val thumb = element.extractImageUrl().takeIf { it.isNotBlank() }?.let { absUrl(it) }
                 val desc = element.selectFirst(".storyline, .description, .summary, .plot, .ep-desc, .ep-story, p:not(.date)")?.text()?.trim()
                     ?.takeIf { it.isNotEmpty() && it != epName && it != epTitle }
-                val data = absUrl(element.attr("href"))
+                val data = element.absUrl("href").ifEmpty { absUrl(element.attr("href")) }
                 episodes.add(
                     newEpisode(data) {
                         this.name = epName
@@ -250,7 +254,7 @@ class NepuProvider : MainAPI() {
                 counter++
                 val epTitle = (element.selectFirst("span, .name, .ep-title, .episode")?.text() ?: element.text()).trim()
                 val epName = epTitle.ifEmpty { "Episode $counter" }
-                val data = absUrl(element.attr("href"))
+                val data = element.absUrl("href").ifEmpty { absUrl(element.attr("href")) }
                 episodes.add(
                     newEpisode(data) {
                         this.name = epName
@@ -322,9 +326,19 @@ class NepuProvider : MainAPI() {
 
         // 2. Slow way: open the page in a hidden browser and catch the video address
         val captured = withContext(Dispatchers.IO) { extractVideoUrlsViaWebView(pageUrl) }
+        lastDebug += " webview=${captured.size}"
         var found = false
         for (raw in captured) {
             if (emitUrl(raw, pageUrl, subtitleCallback, callback)) found = true
+        }
+        if (!found) {
+            // Nothing worked: show a note in the link list so we can see why
+            callback(
+                newExtractorLink(name, "DEBUG $lastDebug", "https://example.com/debug.m3u8", ExtractorLinkType.M3U8) {
+                    this.quality = 0
+                },
+            )
+            found = true
         }
         return found
     }
@@ -393,13 +407,16 @@ class NepuProvider : MainAPI() {
         } catch (e: Exception) {
             return false
         }
-        val document = response.document
+        val document = org.jsoup.Jsoup.parse(response.text, pageUrl)
+        lastDebug = "page=${pageUrl.substringAfter(mainUrl).take(40)} title=${document.title().take(30)}"
 
         val embedIds = document.select("a#videoSource, .btn-service, [data-embed], .server, .servers li, .play-server, [data-id]")
             .mapNotNull {
                 val id = it.attr("data-embed").ifEmpty { it.attr("data-id") }.trim()
                 id.takeIf { s -> s.isNotEmpty() }
             }.distinct()
+
+        lastDebug += " embeds=${embedIds.size}"
 
         for (embedId in embedIds) {
             try {
@@ -414,6 +431,8 @@ class NepuProvider : MainAPI() {
                     cookies = response.cookies,
                     interceptor = cfKiller,
                 ).text
+
+                lastDebug += " len=${body.length}"
 
                 val servedUrlRegex = Regex("""(?:var|let|const)\s+(?:relayManifestUrl|servedUrl|plainManifestUrl|opaqueManifestUrl|manifestUrl)\s*=\s*["']([^"']+)["']""")
                 var rawServedUrl = servedUrlRegex.find(body)?.groupValues?.get(1)
@@ -447,12 +466,14 @@ class NepuProvider : MainAPI() {
 
                     if (emitUrl(servedUrl, pageUrl, subtitleCallback, callback)) found = true
                 }
-            } catch (_: Exception) {
+            } catch (e: Exception) {
+                lastDebug += " err=${e.message?.take(40)}"
             }
         }
 
         // Players placed directly in the page
         val iframes = document.select("div#player iframe, .embed-code iframe, div.source-box iframe, .player-iframe, iframe[src*='embed'], iframe")
+        lastDebug += " iframes=${iframes.size}"
         for (iframe in iframes) {
             val rawSrc = iframe.attr("src").ifEmpty { iframe.attr("data-src") }
             if (rawSrc.isNotBlank() && !rawSrc.contains("index.html") && !rawSrc.startsWith("about:") && !rawSrc.startsWith("javascript:")) {
