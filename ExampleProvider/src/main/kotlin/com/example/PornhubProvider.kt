@@ -137,7 +137,7 @@ class PornhubProvider : MainAPI() {
                 ?: linkElement.text().takeIf { it.isNotBlank() }
                 ?: return@mapNotNull null
 
-            val thumb: String? = imageElement?.let { extractListingThumbnail(it) }
+            val thumb: String? = if (imageElement == null) null else extractListingThumbnail(imageElement)
 
             newMovieSearchResponse(title.trim(), url, TvType.NSFW) {
                 this.posterUrl = thumb
