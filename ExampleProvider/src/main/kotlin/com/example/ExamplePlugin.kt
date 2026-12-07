@@ -7,7 +7,10 @@ import com.lagradost.cloudstream3.plugins.Plugin
 @CloudstreamPlugin
 class ExamplePlugin : Plugin() {
     override fun load(context: Context) {
-        CinejoyProvider.appContext = context.applicationContext
+        val appContext = context.applicationContext
+        CinejoyProvider.appContext = appContext
+        NepuProvider.appContext = appContext
         registerMainAPI(CinejoyProvider())
+        registerMainAPI(NepuProvider())
     }
 }
