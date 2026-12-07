@@ -12,5 +12,6 @@ class ExamplePlugin : Plugin() {
         NepuProvider.appContext = appContext
         registerMainAPI(CinejoyProvider())
         registerMainAPI(NepuProvider())
+        registerMainAPI(PornhubProvider())
     }
 }
