@@ -74,6 +74,18 @@ class NepuProvider : MainAPI() {
         ""
     }
 
+    // Makes a relative link into a full link
+    private fun absUrl(url: String): String {
+        val u = url.trim()
+        return when {
+            u.isEmpty() -> ""
+            u.startsWith("http") -> u
+            u.startsWith("//") -> "https:$u"
+            u.startsWith("/") -> mainUrl + u
+            else -> "$mainUrl/$u"
+        }
+    }
+
     // ============================== Lists ==============================
 
     private fun Element.extractImageUrl(): String {
@@ -105,8 +117,8 @@ class NepuProvider : MainAPI() {
             ?: element.selectFirst("img")?.attr("alt")?.takeIf { it.isNotBlank() }
             ?: link.attr("title").takeIf { it.isNotBlank() }
             ?: return null
-        val url = fixUrl(href)
-        val poster = element.extractImageUrl().takeIf { it.isNotBlank() }?.let { fixUrl(it) }
+        val url = absUrl(href)
+        val poster = element.extractImageUrl().takeIf { it.isNotBlank() }?.let { absUrl(it) }
         return if (url.contains("/movie/")) {
             newMovieSearchResponse(title, url, TvType.Movie) { this.posterUrl = poster }
         } else {
@@ -160,14 +172,19 @@ class NepuProvider : MainAPI() {
             ?: doc.selectFirst("h1.title, .entry-title, .m-title, .jws-post-title, h1")?.text()?.takeIf { it.isNotBlank() }
             ?: return null
 
-        val description = doc.selectFirst("div#info p, .description, .entry-content p, .storyline, #edit-2, div.detail div.text, meta[name='description'], meta[property='og:description']")?.let {
-            if (it.tagName() == "meta") it.attr("content") else it.text()
+        val descEl = doc.selectFirst("div#info p, .description, .entry-content p, .storyline, #edit-2, div.detail div.text, meta[name='description'], meta[property='og:description']")
+        val description: String? = if (descEl == null) {
+            null
+        } else if (descEl.tagName() == "meta") {
+            descEl.attr("content")
+        } else {
+            descEl.text()
         }
         val tags = doc.select("div.sgeneros a, .genres a, .entry-content .genre a, .ganre-wrapper a, div.video-attr:contains(Genre) a").map { it.text() }
         val posterRaw = sheader?.extractImageUrl()?.takeIf { it.isNotBlank() }
             ?: doc.selectFirst("meta[property='og:image']")?.attr("content")
             ?: ""
-        val poster = posterRaw.takeIf { it.isNotBlank() }?.let { fixUrl(it) }
+        val poster = posterRaw.takeIf { it.isNotBlank() }?.let { absUrl(it) }
 
         if (url.contains("/movie/")) {
             return newMovieLoadResponse(title, url, TvType.Movie, url) {
@@ -209,10 +226,10 @@ class NepuProvider : MainAPI() {
                 val epTitle = (element.selectFirst("span, .name, .ep-title, .episode")?.text() ?: element.text()).trim()
                 val epName = epTitle.ifEmpty { "Episode $counter" }
                 val epNum = parseEpisodeNumber(epName) ?: counter
-                val thumb = element.extractImageUrl().takeIf { it.isNotBlank() }?.let { fixUrl(it) }
+                val thumb = element.extractImageUrl().takeIf { it.isNotBlank() }?.let { absUrl(it) }
                 val desc = element.selectFirst(".storyline, .description, .summary, .plot, .ep-desc, .ep-story, p:not(.date)")?.text()?.trim()
                     ?.takeIf { it.isNotEmpty() && it != epName && it != epTitle }
-                val data = fixUrl(element.attr("href"))
+                val data = absUrl(element.attr("href"))
                 episodes.add(
                     newEpisode(data) {
                         this.name = epName
@@ -233,7 +250,7 @@ class NepuProvider : MainAPI() {
                 counter++
                 val epTitle = (element.selectFirst("span, .name, .ep-title, .episode")?.text() ?: element.text()).trim()
                 val epName = epTitle.ifEmpty { "Episode $counter" }
-                val data = fixUrl(element.attr("href"))
+                val data = absUrl(element.attr("href"))
                 episodes.add(
                     newEpisode(data) {
                         this.name = epName
@@ -249,7 +266,7 @@ class NepuProvider : MainAPI() {
         if (unique.isEmpty()) {
             // Movie fallback: use the play button, or the page itself
             val playButton = doc.selectFirst("a[href*='/episode/'], a[href*='/movie/'], a[href*='/serie/'], a[href*='/show/'], a.btn-play, a.watch-now, .play-btn a")
-            val playUrl = playButton?.attr("href")?.takeIf { it.isNotBlank() }?.let { fixUrl(it) } ?: url
+            val playUrl = playButton?.attr("href")?.takeIf { it.isNotBlank() }?.let { absUrl(it) } ?: url
             return newMovieLoadResponse(title, url, TvType.Movie, playUrl) {
                 this.posterUrl = poster
                 this.plot = description
@@ -298,7 +315,7 @@ class NepuProvider : MainAPI() {
         subtitleCallback: (SubtitleFile) -> Unit,
         callback: (ExtractorLink) -> Unit,
     ): Boolean {
-        val pageUrl = fixUrl(data)
+        val pageUrl = absUrl(data)
 
         // 1. Fast way: ask the site directly
         if (extractFromPage(pageUrl, subtitleCallback, callback)) return true
@@ -423,7 +440,7 @@ class NepuProvider : MainAPI() {
 
                 if (!rawServedUrl.isNullOrEmpty()) {
                     val cleanUrl = rawServedUrl.replace("\\u0026", "&").replace("\\/", "/").trim()
-                    val servedUrl = fixUrl(cleanUrl)
+                    val servedUrl = absUrl(cleanUrl)
 
                     Regex("""var hlsFileName\s*=\s*"([^"]+)"""").find(body)?.let { hlsFile = it.groupValues[1] }
                     Regex("""var playerNonce\s*=\s*"([^"]+)"""").find(body)?.let { playerNonce = it.groupValues[1] }
@@ -439,7 +456,7 @@ class NepuProvider : MainAPI() {
         for (iframe in iframes) {
             val rawSrc = iframe.attr("src").ifEmpty { iframe.attr("data-src") }
             if (rawSrc.isNotBlank() && !rawSrc.contains("index.html") && !rawSrc.startsWith("about:") && !rawSrc.startsWith("javascript:")) {
-                val src = fixUrl(rawSrc)
+                val src = absUrl(rawSrc)
                 try {
                     if (emitUrl(src, src, subtitleCallback, callback)) found = true
                 } catch (_: Exception) {
@@ -492,7 +509,7 @@ class NepuProvider : MainAPI() {
                                 }
                                 if (!rawUrl.isNullOrEmpty()) {
                                     val cleanUrl = rawUrl.replace("\\u0026", "&").replace("\\/", "/").trim()
-                                    capturedUrls.add(fixUrl(cleanUrl))
+                                    capturedUrls.add(absUrl(cleanUrl))
                                     latch.countDown()
                                 }
                                 Regex("""var hlsFileName\s*=\s*"([^"]+)"""").find(data)?.let { hlsFile = it.groupValues[1] }
@@ -594,10 +611,10 @@ class NepuProvider : MainAPI() {
                                     if (n.isNotEmpty()) playerNonce = n
                                     if (u.isNotEmpty()) {
                                         val cleanU = u.replace("\\u0026", "&").replace("\\/", "/").trim()
-                                        capturedUrls.add(fixUrl(cleanU))
+                                        capturedUrls.add(absUrl(cleanU))
                                     }
                                     if (src.isNotEmpty() && !src.contains("about:") && !src.contains("javascript:")) {
-                                        capturedUrls.add(fixUrl(src))
+                                        capturedUrls.add(absUrl(src))
                                     }
                                 }
                             } catch (_: Exception) {
