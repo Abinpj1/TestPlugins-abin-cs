@@ -346,10 +346,14 @@ class FlixerProvider : MainAPI() {
         }
 
         // Servers
+        val dbg = java.util.Collections.synchronizedList(mutableListOf<String>())
         var found = false
         val servers = try {
-            JSONObject(app.get("https://vidrock.ru/api/$path", headers = vidrockHeaders).text)
+            val res = app.get("https://vidrock.ru/api/$path", headers = vidrockHeaders)
+            dbg.add("api=${res.code} len=${res.text.length} head=${res.text.take(50).replace("\n", " ")}")
+            JSONObject(res.text)
         } catch (e: Exception) {
+            dbg.add("api err=${e.message?.take(50)}")
             null
         }
 
@@ -365,12 +369,21 @@ class FlixerProvider : MainAPI() {
                             val dto = servers.optJSONObject(serverName)
                             val encrypted = dto?.str("url")
                             if (encrypted == null) {
+                                dbg.add("$serverName: no url")
                                 false
                             } else {
                                 val streamUrl = decryptVidrock(encrypted)
-                                if (streamUrl.isBlank()) false else emitServer(serverName, streamUrl, callback)
+                                if (streamUrl.isBlank()) {
+                                    dbg.add("$serverName: decrypt failed len=${encrypted.length}")
+                                    false
+                                } else {
+                                    val ok = emitServer(serverName, streamUrl, callback)
+                                    dbg.add("$serverName: ok=$ok")
+                                    ok
+                                }
                             }
                         } catch (e: Exception) {
+                            dbg.add("$serverName err=${e.message?.take(40)}")
                             false
                         }
                     }
@@ -387,9 +400,20 @@ class FlixerProvider : MainAPI() {
                 callback(it)
             }
             if (got) found = true
-        } catch (_: Exception) {
+            dbg.add("vidsrc=$got")
+        } catch (e: Exception) {
+            dbg.add("vidsrc err=${e.message?.take(40)}")
         }
 
+        if (!found) {
+            // Nothing worked: show a note in the link list so we can see why
+            callback(
+                newExtractorLink(name, "DEBUG ${dbg.joinToString(" | ")}", "https://example.com/debug.m3u8", ExtractorLinkType.M3U8) {
+                    this.quality = 0
+                },
+            )
+            found = true
+        }
         return found
     }
 
