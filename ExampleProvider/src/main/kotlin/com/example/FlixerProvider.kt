@@ -29,6 +29,7 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import okhttp3.Headers
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import org.json.JSONArray
 import org.json.JSONObject
 import java.net.URLEncoder
@@ -430,6 +431,16 @@ class FlixerProvider : MainAPI() {
             dbg.add("vidsrc err=${e.message?.take(40)}")
         }
 
+        val hidden = dbg.filter { it.startsWith("FAIL ") }
+        if (found && hidden.isNotEmpty()) {
+            // Tells which servers were hidden and why (not a playable link)
+            callback(
+                newExtractorLink(name, "Info: hidden servers ${hidden.joinToString(" | ") { it.removePrefix("FAIL ") }}", "https://example.com/info.m3u8", ExtractorLinkType.M3U8) {
+                    this.quality = 0
+                },
+            )
+        }
+
         if (!found) {
             // Nothing worked: show a note in the link list so we can see why
             callback(
@@ -447,16 +458,47 @@ class FlixerProvider : MainAPI() {
         return lower.endsWith(".mp4") || lower.endsWith(".mkv") || lower.endsWith(".webm")
     }
 
-    // Tries the blank-name way first, then the old way. Gives back the text and the headers that worked.
-    private suspend fun fetchWithFallback(url: String): Pair<String, Map<String, String>>? {
-        for (h in listOf(bareHeaders, refererHeaders)) {
+    private class LaneFetch(val text: String?, val headers: Map<String, String>?, val note: String)
+
+    // Header sets to try, in order: blank name (what the servers want), normal name, and the old way
+    private val headerSets: List<Pair<String, Map<String, String>>>
+        get() = listOf(
+            "blank" to bareHeaders,
+            "ua" to mapOf("user-agent" to USER_AGENT),
+            "ref" to refererHeaders,
+        )
+
+    // Checks the first address inside a playlist, so a server that opens its playlist but refuses its video is found
+    private suspend fun probeFirstUri(masterUrl: String, text: String, h: Map<String, String>): String? {
+        val trimmed = text.trim()
+        if (!trimmed.startsWith("#EXTM3U")) return null
+        val uri = trimmed.lines().map { it.trim() }.firstOrNull { it.isNotEmpty() && !it.startsWith("#") } ?: return null
+        val full = masterUrl.toHttpUrlOrNull()?.resolve(uri)?.toString() ?: return null
+        return try {
+            val r = app.get(full, headers = h + mapOf("range" to "bytes=0-0"))
+            if (r.code in 200..299) "ok" else "HTTP ${r.code}"
+        } catch (e: Exception) {
+            "err ${e.message?.take(20)}"
+        }
+    }
+
+    private suspend fun fetchLane(url: String): LaneFetch {
+        val notes = mutableListOf<String>()
+        for ((label, h) in headerSets) {
             try {
                 val r = app.get(url, headers = h)
-                if (r.code in 200..299 && r.text.isNotBlank()) return Pair(r.text, h)
-            } catch (_: Exception) {
+                if (r.code !in 200..299 || r.text.isBlank()) {
+                    notes.add("$label:HTTP ${r.code}")
+                    continue
+                }
+                val probe = probeFirstUri(url, r.text, h)
+                if (probe == null || probe == "ok") return LaneFetch(r.text, h, "$label ok")
+                notes.add("$label:list ok, video $probe")
+            } catch (e: Exception) {
+                notes.add("$label:err ${e.message?.take(20)}")
             }
         }
-        return null
+        return LaneFetch(null, null, notes.joinToString(", "))
     }
 
     private fun toOkHeaders(map: Map<String, String>): Headers =
@@ -511,15 +553,14 @@ class FlixerProvider : MainAPI() {
             return true
         }
 
-        val fetched = fetchWithFallback(streamUrl)
-        if (fetched == null) {
-            dbg.add("$serverName: could not open ${streamUrl.take(45)}")
-            // Still offer it, in case the player can open it
-            emitHls(serverName, streamUrl, bareHeaders, null, callback)
-            return true
+        val lane = fetchLane(streamUrl)
+        if (lane.text == null || lane.headers == null) {
+            // This server cannot be opened from the app, so it is not shown as a link
+            dbg.add("FAIL $serverName (${lane.note})")
+            return false
         }
-        val text = fetched.first.trim()
-        val usedHeaders = fetched.second
+        val text = lane.text.trim()
+        val usedHeaders = lane.headers
 
         // A list of files with their sizes: [{"resolution":720,"url":"..."}]
         if (text.startsWith("[")) {
