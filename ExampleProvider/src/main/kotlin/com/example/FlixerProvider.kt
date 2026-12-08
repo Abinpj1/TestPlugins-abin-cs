@@ -65,12 +65,25 @@ class FlixerProvider : MainAPI() {
             "Accept" to "application/json, text/plain, */*",
         )
 
+    // Headers for the video service API (lower case names replace the app's own defaults)
     private val vidrockHeaders: Map<String, String>
         get() = mapOf(
-            "User-Agent" to USER_AGENT,
-            "Referer" to "https://vidrock.ru/",
-            "Origin" to "https://vidrock.ru",
-            "Accept" to "application/json, text/plain, */*",
+            "user-agent" to USER_AGENT,
+            "referer" to "https://vidrock.net/",
+            "origin" to "https://vidrock.net",
+            "accept" to "application/json, text/plain, */*",
+        )
+
+    // The video servers refuse a normal browser name and any vidrock Referer,
+    // so the first try uses a blank name and no Referer. The second try is the old way.
+    private val bareHeaders: Map<String, String>
+        get() = mapOf("user-agent" to " ")
+
+    private val refererHeaders: Map<String, String>
+        get() = mapOf(
+            "user-agent" to USER_AGENT,
+            "referer" to "https://vidrock.net/",
+            "origin" to "https://vidrock.net",
         )
 
     // ============================== Helpers ==============================
@@ -348,14 +361,26 @@ class FlixerProvider : MainAPI() {
         // Servers
         val dbg = java.util.Collections.synchronizedList(mutableListOf<String>())
         var found = false
-        val servers = try {
-            val res = app.get("https://vidrock.ru/api/$path", headers = vidrockHeaders)
-            dbg.add("api=${res.code} len=${res.text.length} head=${res.text.take(50).replace("\n", " ")}")
-            JSONObject(res.text)
-        } catch (e: Exception) {
-            dbg.add("api err=${e.message?.take(50)}")
-            null
+
+        var serversFound: JSONObject? = null
+        for (base in VIDROCK_BASES) {
+            try {
+                val res = app.get(
+                    "$base/api/$path",
+                    headers = vidrockHeaders + mapOf("referer" to "$base/", "origin" to base),
+                )
+                val text = res.text.trim()
+                if (text.startsWith("{")) {
+                    serversFound = JSONObject(text)
+                    dbg.add("$base api=${res.code} ok")
+                    break
+                }
+                dbg.add("$base api=${res.code} not json: ${text.take(30).replace("\n", " ")}")
+            } catch (e: Exception) {
+                dbg.add("$base err=${e.message?.take(40)}")
+            }
         }
+        val servers = serversFound
 
         if (servers != null) {
             val names = mutableListOf<String>()
@@ -377,7 +402,7 @@ class FlixerProvider : MainAPI() {
                                     dbg.add("$serverName: decrypt failed len=${encrypted.length}")
                                     false
                                 } else {
-                                    val ok = emitServer(serverName, streamUrl, callback)
+                                    val ok = emitServer(serverName, streamUrl, callback, dbg)
                                     dbg.add("$serverName: ok=$ok")
                                     ok
                                 }
@@ -417,50 +442,36 @@ class FlixerProvider : MainAPI() {
         return found
     }
 
-    private suspend fun emitServer(serverName: String, streamUrl: String, callback: (ExtractorLink) -> Unit): Boolean {
-        val okHeaders = Headers.Builder().apply {
-            vidrockHeaders.forEach { (k, v) -> set(k, v) }
-        }.build()
+    private fun isFileUrl(url: String): Boolean {
+        val lower = url.substringBefore('?').lowercase()
+        return lower.endsWith(".mp4") || lower.endsWith(".mkv") || lower.endsWith(".webm")
+    }
 
-        // Astra gives a list of direct MP4 files
-        if (serverName.equals("Astra", ignoreCase = true)) {
-            var any = false
-            val arr = JSONArray(app.get(streamUrl, headers = vidrockHeaders).text)
-            for (i in 0 until arr.length()) {
-                val o = arr.optJSONObject(i) ?: continue
-                val url = o.str("url") ?: continue
-                val res = o.optInt("resolution", 720)
-                callback(
-                    newExtractorLink(name, "$serverName ${res}p", url, ExtractorLinkType.VIDEO) {
-                        this.referer = "https://vidrock.ru/"
-                        this.quality = res
-                        this.headers = vidrockHeaders
-                    },
-                )
-                any = true
+    // Tries the blank-name way first, then the old way. Gives back the text and the headers that worked.
+    private suspend fun fetchWithFallback(url: String): Pair<String, Map<String, String>>? {
+        for (h in listOf(bareHeaders, refererHeaders)) {
+            try {
+                val r = app.get(url, headers = h)
+                if (r.code in 200..299 && r.text.isNotBlank()) return Pair(r.text, h)
+            } catch (_: Exception) {
             }
-            return any
         }
+        return null
+    }
 
-        val lower = streamUrl.substringBefore('?').lowercase()
-        if (lower.endsWith(".mp4") || lower.endsWith(".mkv") || lower.endsWith(".webm")) {
-            callback(
-                newExtractorLink(name, "$serverName Direct", streamUrl, ExtractorLinkType.VIDEO) {
-                    this.referer = "https://vidrock.ru/"
-                    this.quality = 0
-                    this.headers = vidrockHeaders
-                },
-            )
-            return true
-        }
+    private fun toOkHeaders(map: Map<String, String>): Headers =
+        Headers.Builder().apply { map.forEach { (k, v) -> set(k, v) } }.build()
 
-        // HLS (also covers streams with a disguised file ending): play it through the local proxy
+    // HLS (also covers streams with a disguised file ending): play it through the local proxy
+    private suspend fun emitHls(
+        serverName: String,
+        url: String,
+        headerMap: Map<String, String>,
+        master: String?,
+        callback: (ExtractorLink) -> Unit,
+    ) {
+        val okHeaders = toOkHeaders(headerMap)
         val heights = mutableListOf<Int>()
-        val master = try {
-            app.get(streamUrl, headers = vidrockHeaders).text
-        } catch (e: Exception) {
-            null
-        }
         if (master != null && master.contains("#EXT-X-STREAM-INF")) {
             Regex("""RESOLUTION=\d+x(\d+)""").findAll(master).forEach { mm ->
                 val h = mm.groupValues[1].toIntOrNull()
@@ -470,24 +481,83 @@ class FlixerProvider : MainAPI() {
         heights.sortDescending()
 
         callback(
-            newExtractorLink(name, "$serverName Auto", hlsServer.proxyMasterUrl(streamUrl, okHeaders, "auto"), ExtractorLinkType.M3U8) {
-                this.referer = "https://vidrock.ru/"
+            newExtractorLink(name, "$serverName Auto", hlsServer.proxyMasterUrl(url, okHeaders, "auto"), ExtractorLinkType.M3U8) {
                 this.quality = heights.firstOrNull() ?: 0
             },
         )
         for (h in heights) {
             callback(
-                newExtractorLink(name, "$serverName ${h}p", hlsServer.proxyMasterUrl(streamUrl, okHeaders, h.toString()), ExtractorLinkType.M3U8) {
-                    this.referer = "https://vidrock.ru/"
+                newExtractorLink(name, "$serverName ${h}p", hlsServer.proxyMasterUrl(url, okHeaders, h.toString()), ExtractorLinkType.M3U8) {
                     this.quality = h
                 },
             )
         }
+    }
+
+    private suspend fun emitServer(
+        serverName: String,
+        streamUrl: String,
+        callback: (ExtractorLink) -> Unit,
+        dbg: MutableList<String>,
+    ): Boolean {
+        // A plain video file
+        if (isFileUrl(streamUrl)) {
+            callback(
+                newExtractorLink(name, "$serverName Direct", streamUrl, ExtractorLinkType.VIDEO) {
+                    this.quality = 0
+                    this.headers = bareHeaders
+                },
+            )
+            return true
+        }
+
+        val fetched = fetchWithFallback(streamUrl)
+        if (fetched == null) {
+            dbg.add("$serverName: could not open ${streamUrl.take(45)}")
+            // Still offer it, in case the player can open it
+            emitHls(serverName, streamUrl, bareHeaders, null, callback)
+            return true
+        }
+        val text = fetched.first.trim()
+        val usedHeaders = fetched.second
+
+        // A list of files with their sizes: [{"resolution":720,"url":"..."}]
+        if (text.startsWith("[")) {
+            var any = false
+            val arr = JSONArray(text)
+            for (i in 0 until arr.length()) {
+                val o = arr.optJSONObject(i) ?: continue
+                val url = o.str("url") ?: continue
+                val res = o.optInt("resolution", 0)
+                val label = if (res > 0) "$serverName ${res}p" else serverName
+                if (isFileUrl(url)) {
+                    callback(
+                        newExtractorLink(name, label, url, ExtractorLinkType.VIDEO) {
+                            this.quality = res
+                            this.headers = usedHeaders
+                        },
+                    )
+                } else {
+                    callback(
+                        newExtractorLink(name, label, hlsServer.proxyMasterUrl(url, toOkHeaders(usedHeaders), null), ExtractorLinkType.M3U8) {
+                            this.quality = res
+                        },
+                    )
+                }
+                any = true
+            }
+            return any
+        }
+
+        emitHls(serverName, streamUrl, usedHeaders, text, callback)
         return true
     }
 
     companion object {
         private const val TMDB_IMAGE_BASE = "https://image.tmdb.org/t/p/w500"
+
+        // The service moved to vidrock.net; the old address is kept as a second try
+        private val VIDROCK_BASES = listOf("https://vidrock.net", "https://vidrock.ru")
         private const val USER_AGENT =
             "Mozilla/5.0 (Linux; Android 13; Pixel 7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Mobile Safari/537.36"
 

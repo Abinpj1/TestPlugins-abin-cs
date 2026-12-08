@@ -358,7 +358,7 @@ class FlixerHlsServer(private val client: OkHttpClient) {
             val builder = Headers.Builder()
             headersStr.split("\n").forEach { line ->
                 val parts = line.split(":", limit = 2)
-                if (parts.size == 2) builder.set(parts[0].trim(), parts[1].trim())
+                if (parts.size == 2) builder.set(parts[0].trim(), parts[1])
             }
             builder.build()
         } catch (_: Exception) {
