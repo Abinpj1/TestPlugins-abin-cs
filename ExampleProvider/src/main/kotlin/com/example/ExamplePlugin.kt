@@ -13,5 +13,6 @@ class ExamplePlugin : Plugin() {
         registerMainAPI(CinejoyProvider())
         registerMainAPI(NepuProvider())
         registerMainAPI(PornhubProvider())
+        registerMainAPI(FlixerProvider())
     }
 }
