@@ -1,0 +1,429 @@
+package com.example
+
+import android.annotation.SuppressLint
+import android.content.Context
+import android.os.Handler
+import android.os.Looper
+import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
+import android.webkit.WebView
+import android.webkit.WebViewClient
+import com.lagradost.cloudstream3.Episode
+import com.lagradost.cloudstream3.HomePageResponse
+import com.lagradost.cloudstream3.LoadResponse
+import com.lagradost.cloudstream3.MainAPI
+import com.lagradost.cloudstream3.MainPageRequest
+import com.lagradost.cloudstream3.SearchResponse
+import com.lagradost.cloudstream3.SearchResponseList
+import com.lagradost.cloudstream3.SubtitleFile
+import com.lagradost.cloudstream3.TvType
+import com.lagradost.cloudstream3.app
+import com.lagradost.cloudstream3.mainPageOf
+import com.lagradost.cloudstream3.newEpisode
+import com.lagradost.cloudstream3.newHomePageResponse
+import com.lagradost.cloudstream3.newMovieLoadResponse
+import com.lagradost.cloudstream3.newMovieSearchResponse
+import com.lagradost.cloudstream3.newSubtitleFile
+import com.lagradost.cloudstream3.newTvSeriesLoadResponse
+import com.lagradost.cloudstream3.newTvSeriesSearchResponse
+import com.lagradost.cloudstream3.toNewSearchResponseList
+import com.lagradost.cloudstream3.utils.ExtractorLink
+import com.lagradost.cloudstream3.utils.ExtractorLinkType
+import com.lagradost.cloudstream3.utils.newExtractorLink
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
+import org.json.JSONObject
+import java.net.URLEncoder
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+
+class VidoraProvider : MainAPI() {
+
+    override var mainUrl = "https://vidora.ac"
+    override var name = "Vidora"
+    override var lang = "en"
+    override val hasMainPage = true
+    override val supportedTypes = setOf(TvType.Movie, TvType.TvSeries)
+
+    // first = TMDB path, second = title shown in the app
+    override val mainPage = mainPageOf(
+        "trending/all/week" to "Trending",
+        "movie/popular" to "Popular Movies",
+        "tv/popular" to "Popular TV Shows",
+        "movie/now_playing" to "Now Playing",
+        "movie/top_rated" to "Top Rated Movies",
+        "tv/top_rated" to "Top Rated TV Shows",
+    )
+
+
+    // ============================== TMDB helpers ==============================
+
+    private fun JSONObject.str(key: String): String? {
+        if (!has(key) || isNull(key)) return null
+        return optString(key).takeIf { it.isNotBlank() }
+    }
+
+    private suspend fun tmdb(path: String, params: Map<String, String> = emptyMap()): JSONObject? {
+        val sb = StringBuilder("$TMDB_URL/$path?api_key=$TMDB_KEY&include_adult=false")
+        for ((k, v) in params) {
+            sb.append("&").append(k).append("=").append(URLEncoder.encode(v, "UTF-8"))
+        }
+        return try {
+            JSONObject(app.get(sb.toString()).text)
+        } catch (e: Exception) {
+            null
+        }
+    }
+
+    private fun parseList(json: JSONObject?, defaultType: String?): List<SearchResponse> {
+        val arr = json?.optJSONArray("results") ?: return emptyList()
+        val out = mutableListOf<SearchResponse>()
+        for (i in 0 until arr.length()) {
+            val item = arr.optJSONObject(i) ?: continue
+            val id = item.optLong("id", 0L)
+            if (id == 0L) continue
+            val type = item.str("media_type") ?: defaultType ?: continue
+            if (type != "movie" && type != "tv") continue
+            val title = item.str("title") ?: item.str("name") ?: continue
+            val poster = item.str("poster_path")?.let { "$IMG_URL$it" }
+            val url = "$type/$id"
+            if (type == "movie") {
+                out.add(
+                    newMovieSearchResponse(title, url, TvType.Movie) {
+                        this.posterUrl = poster
+                    },
+                )
+            } else {
+                out.add(
+                    newTvSeriesSearchResponse(title, url, TvType.TvSeries) {
+                        this.posterUrl = poster
+                    },
+                )
+            }
+        }
+        return out
+    }
+
+    // ============================== Home page ==============================
+
+    private fun hasNextPage(json: JSONObject?, page: Int, count: Int): Boolean {
+        val total = json?.optInt("total_pages", 0) ?: 0
+        return if (total > 0) page < total else count > 0
+    }
+
+    override suspend fun getMainPage(page: Int, request: MainPageRequest): HomePageResponse? {
+        val json = tmdb(request.data, mapOf("page" to page.toString())) ?: return null
+        val defaultType = when {
+            request.data.startsWith("movie") -> "movie"
+            request.data.startsWith("tv") -> "tv"
+            else -> null
+        }
+        val items = parseList(json, defaultType)
+        return newHomePageResponse(request.name, items, hasNext = hasNextPage(json, page, items.size))
+    }
+
+    // ============================== Search ==============================
+
+    private suspend fun searchPage(query: String, page: Int): List<SearchResponse> {
+        val json = tmdb("search/multi", mapOf("query" to query, "page" to page.toString()))
+        return parseList(json, null)
+    }
+
+    // Older app versions use this one (first page only)
+    override suspend fun search(query: String): List<SearchResponse>? = searchPage(query, 1)
+
+    // Newer app versions use this one, so search results can be scrolled page after page
+    override suspend fun search(query: String, page: Int): SearchResponseList? =
+        searchPage(query, page).toNewSearchResponseList()
+
+    // ============================== Details ==============================
+
+    override suspend fun load(url: String): LoadResponse? {
+        // The app may add the site address in front of our link, so find "movie/123" or "tv/123" inside it
+        val match = Regex("""(movie|tv)/(\d+)""").find(url) ?: return null
+        val type = match.groupValues[1]
+        val id = match.groupValues[2]
+        val isTv = type == "tv"
+
+        val details = tmdb("$type/$id") ?: return null
+
+        val title = details.str("title") ?: details.str("name") ?: return null
+        val poster = details.str("poster_path")?.let { "$IMG_URL$it" }
+        val backdrop = details.str("backdrop_path")?.let { "$IMG_URL$it" }
+        val year = (details.str("release_date") ?: details.str("first_air_date"))
+            ?.take(4)?.toIntOrNull()
+
+        val genres = mutableListOf<String>()
+        val genreArr = details.optJSONArray("genres")
+        if (genreArr != null) {
+            for (i in 0 until genreArr.length()) {
+                genreArr.optJSONObject(i)?.str("name")?.let { genres.add(it) }
+            }
+        }
+
+        val plotText = buildString {
+            val score = details.optDouble("vote_average", 0.0)
+            if (score > 0.0) append("Rating: ${"%.1f".format(score)}/10\n\n")
+            append(details.str("overview") ?: "")
+        }.trim()
+
+        if (!isTv) {
+            return newMovieLoadResponse(title, "$type/$id", TvType.Movie, "movie|$id||") {
+                this.posterUrl = poster
+                this.backgroundPosterUrl = backdrop
+                this.plot = plotText
+                this.year = year
+                this.tags = genres
+            }
+        }
+
+        val episodes = mutableListOf<Episode>()
+        val seasonArr = details.optJSONArray("seasons")
+        if (seasonArr != null) {
+            for (i in 0 until seasonArr.length()) {
+                val seasonNum = seasonArr.optJSONObject(i)?.optInt("season_number", 0) ?: 0
+                if (seasonNum <= 0) continue
+                val seasonJson = tmdb("tv/$id/season/$seasonNum") ?: continue
+                val epArr = seasonJson.optJSONArray("episodes") ?: continue
+                for (j in 0 until epArr.length()) {
+                    val ep = epArr.optJSONObject(j) ?: continue
+                    val epNum = ep.optInt("episode_number", 0)
+                    if (epNum <= 0) continue
+                    val epName = ep.str("name") ?: "Episode $epNum"
+                    val still = ep.str("still_path")?.let { "$IMG_URL$it" }
+                    val overview = ep.str("overview")
+                    episodes.add(
+                        newEpisode("tv|$id|$seasonNum|$epNum") {
+                            this.name = epName
+                            this.season = seasonNum
+                            this.episode = epNum
+                            this.posterUrl = still
+                            this.description = overview
+                        },
+                    )
+                }
+            }
+        }
+
+        return newTvSeriesLoadResponse(title, "$type/$id", TvType.TvSeries, episodes) {
+            this.posterUrl = poster
+            this.backgroundPosterUrl = backdrop
+            this.plot = plotText
+            this.year = year
+            this.tags = genres
+        }
+    }
+
+    // ============================== Video links ==============================
+
+    private val playHeaders: Map<String, String>
+        get() = mapOf(
+            "user-agent" to USER_AGENT,
+            "referer" to "$mainUrl/",
+            "origin" to mainUrl,
+        )
+
+    override suspend fun loadLinks(
+        data: String,
+        isCasting: Boolean,
+        subtitleCallback: (SubtitleFile) -> Unit,
+        callback: (ExtractorLink) -> Unit,
+    ): Boolean {
+        // The app may add the site address in front of our data, so search for the part we need
+        val m = Regex("""(movie|tv)\|(\d+)\|(\d*)\|(\d*)""").find(data) ?: return false
+        val mediaType = m.groupValues[1]
+        val id = m.groupValues[2]
+        val season = m.groupValues[3].ifBlank { "1" }
+        val ep = m.groupValues[4].ifBlank { "1" }
+
+        // Vidora's documented embed addresses
+        val options = "autoplay=true&poster=false&title=false"
+        val embedUrl = if (mediaType == "movie") {
+            "$mainUrl/movie/$id?$options"
+        } else {
+            "$mainUrl/tv/$id/$season/$ep?$options"
+        }
+
+        val streams = java.util.Collections.synchronizedList(mutableListOf<String>())
+        val subs = java.util.Collections.synchronizedList(mutableListOf<String>())
+        withContext(Dispatchers.IO) { captureWithWebView(embedUrl, streams, subs) }
+
+        var found = false
+        val seen = HashSet<String>()
+        var index = 0
+
+        for (url in streams.distinct()) {
+            if (!seen.add(url)) continue
+            index++
+            val label = if (index == 1) "Vidora" else "Vidora $index"
+
+            if (url.contains(".m3u8", ignoreCase = true)) {
+                val master = try {
+                    app.get(url, headers = playHeaders).text
+                } catch (e: Exception) {
+                    null
+                }
+                val heights = mutableListOf<Int>()
+                if (master != null && master.contains("#EXT-X-STREAM-INF")) {
+                    val lines = master.lines()
+                    var i = 0
+                    while (i < lines.size) {
+                        val line = lines[i].trim()
+                        if (line.startsWith("#EXT-X-STREAM-INF")) {
+                            val height = Regex("""RESOLUTION=\d+x(\d+)""").find(line)?.groupValues?.getOrNull(1)?.toIntOrNull()
+                            var j = i + 1
+                            while (j < lines.size && (lines[j].isBlank() || lines[j].startsWith("#"))) j++
+                            if (j < lines.size) {
+                                val variant = url.toHttpUrlOrNull()?.resolve(lines[j].trim())?.toString()
+                                if (variant != null && seen.add(variant)) {
+                                    callback(
+                                        newExtractorLink(name, "$label ${height ?: 0}p", variant, ExtractorLinkType.M3U8) {
+                                            this.referer = "$mainUrl/"
+                                            this.quality = height ?: 0
+                                            this.headers = playHeaders
+                                        },
+                                    )
+                                    if (height != null) heights.add(height)
+                                    found = true
+                                }
+                            }
+                            i = j
+                        }
+                        i++
+                    }
+                }
+                callback(
+                    newExtractorLink(name, "$label Auto", url, ExtractorLinkType.M3U8) {
+                        this.referer = "$mainUrl/"
+                        this.quality = heights.maxOrNull() ?: 0
+                        this.headers = playHeaders
+                    },
+                )
+                found = true
+            } else {
+                callback(
+                    newExtractorLink(name, "$label MP4", url, ExtractorLinkType.VIDEO) {
+                        this.referer = "$mainUrl/"
+                        this.quality = 0
+                        this.headers = playHeaders
+                    },
+                )
+                found = true
+            }
+        }
+
+        var subIndex = 0
+        for (sub in subs.distinct()) {
+            subIndex++
+            val code = Regex("""[/_.\-]([a-zA-Z]{2,3})\.(?:vtt|srt)""").find(sub.substringBefore('?'))?.groupValues?.getOrNull(1)
+            try {
+                subtitleCallback(newSubtitleFile(code ?: "Subtitle $subIndex", sub))
+            } catch (_: Exception) {
+            }
+        }
+
+        if (!found) {
+            // Nothing worked: show a note in the link list so we can see why
+            callback(
+                newExtractorLink(
+                    name,
+                    "DEBUG streams=${streams.size} subs=${subs.size} context=${appContext != null}",
+                    "https://example.com/debug.m3u8",
+                    ExtractorLinkType.M3U8,
+                ) {
+                    this.quality = 0
+                },
+            )
+            found = true
+        }
+        return found
+    }
+
+    // Opens Vidora's own player page in a hidden browser and notes the video and subtitle addresses it asks for
+    @SuppressLint("SetJavaScriptEnabled")
+    private fun captureWithWebView(
+        pageUrl: String,
+        streams: MutableList<String>,
+        subs: MutableList<String>,
+    ) {
+        val ctx = appContext ?: return
+        val latch = CountDownLatch(1)
+        val handler = Handler(Looper.getMainLooper())
+        val settled = AtomicBoolean(false)
+        val webViewHolder = arrayOfNulls<WebView>(1)
+
+        handler.post {
+            try {
+                val wv = WebView(ctx)
+                webViewHolder[0] = wv
+                wv.settings.javaScriptEnabled = true
+                wv.settings.domStorageEnabled = true
+                wv.settings.mediaPlaybackRequiresUserGesture = false
+                wv.settings.userAgentString = USER_AGENT
+
+                wv.webViewClient = object : WebViewClient() {
+                    override fun shouldInterceptRequest(
+                        view: WebView?,
+                        request: WebResourceRequest?,
+                    ): WebResourceResponse? {
+                        val url = request?.url?.toString() ?: return null
+                        val path = url.substringBefore('?').lowercase()
+                        if (path.endsWith(".m3u8") || path.endsWith(".mp4")) {
+                            streams.add(url)
+                            // Wait a moment for the other qualities, then finish
+                            if (settled.compareAndSet(false, true)) {
+                                handler.postDelayed({ latch.countDown() }, 3000)
+                            }
+                        } else if (path.endsWith(".vtt") || path.endsWith(".srt")) {
+                            subs.add(url)
+                        }
+                        return null
+                    }
+
+                    override fun onPageFinished(view: WebView?, url: String?) {
+                        // Press play in case the player waits for it
+                        val clickPlay = """
+                            (function() {
+                                var v = document.querySelector('video');
+                                if (v) { v.muted = true; v.play(); }
+                                var b = document.querySelector('button[aria-label*="lay" i], .play-button, .vjs-big-play-button, .plyr__control--overlaid');
+                                if (b) { b.click(); }
+                            })();
+                        """.trimIndent()
+                        view?.evaluateJavascript(clickPlay, null)
+                        handler.postDelayed({ view?.evaluateJavascript(clickPlay, null) }, 4000)
+                    }
+                }
+
+                wv.loadUrl(pageUrl)
+            } catch (e: Exception) {
+                latch.countDown()
+            }
+        }
+
+        latch.await(25, TimeUnit.SECONDS)
+
+        handler.post {
+            try {
+                webViewHolder[0]?.stopLoading()
+                webViewHolder[0]?.destroy()
+            } catch (_: Exception) {
+            }
+        }
+    }
+
+    companion object {
+        // Set by ExamplePlugin when the plugin loads
+        @Volatile
+        var appContext: Context? = null
+
+        // If movie lists ever stop loading, replace this with your own free key from themoviedb.org
+        private const val TMDB_URL = "https://api.themoviedb.org/3"
+        private const val TMDB_KEY = "8476a7ab80ad76f0936744df0430e67c"
+        private const val IMG_URL = "https://image.tmdb.org/t/p/w500"
+        private const val USER_AGENT =
+            "Mozilla/5.0 (Linux; Android 13; Pixel 7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Mobile Safari/537.36"
+    }
+}
