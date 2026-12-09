@@ -31,6 +31,9 @@ import com.lagradost.cloudstream3.utils.ExtractorLink
 import com.lagradost.cloudstream3.utils.ExtractorLinkType
 import com.lagradost.cloudstream3.utils.newExtractorLink
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.withContext
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import org.json.JSONObject
@@ -251,60 +254,92 @@ class VidoraProvider : MainAPI() {
         withContext(Dispatchers.IO) { captureWithWebView(embedUrl, streams, subs) }
 
         var found = false
-        val seen = HashSet<String>()
-        var index = 0
 
-        for (url in streams.distinct()) {
-            if (!seen.add(url)) continue
+        // Look inside every playlist the player asked for. Only a "master" playlist (the one that
+        // lists the picture qualities together with the sound) is a real source. The small playlists
+        // inside it carry only picture or only sound, so playing one alone gives a black screen
+        // or no sound. Those are skipped.
+        val playlistUrls = streams.distinct().filter { it.substringBefore('?').lowercase().endsWith(".m3u8") }
+        val probed = coroutineScope {
+            playlistUrls.map { u ->
+                async(Dispatchers.IO) {
+                    val text = try {
+                        app.get(u, headers = playHeaders).text
+                    } catch (e: Exception) {
+                        null
+                    }
+                    Pair(u, text)
+                }
+            }.awaitAll()
+        }
+        val masters = probed.filter { it.second?.contains("#EXT-X-STREAM-INF") == true }
+
+        var index = 0
+        val seenMasters = HashSet<String>()
+        for ((url, text) in masters) {
+            if (text == null || !seenMasters.add(url)) continue
             index++
             val label = if (index == 1) "Vidora" else "Vidora $index"
 
-            if (url.contains(".m3u8", ignoreCase = true)) {
-                val master = try {
-                    app.get(url, headers = playHeaders).text
-                } catch (e: Exception) {
-                    null
-                }
-                val heights = mutableListOf<Int>()
-                if (master != null && master.contains("#EXT-X-STREAM-INF")) {
-                    val lines = master.lines()
-                    var i = 0
-                    while (i < lines.size) {
-                        val line = lines[i].trim()
-                        if (line.startsWith("#EXT-X-STREAM-INF")) {
-                            val height = Regex("""RESOLUTION=\d+x(\d+)""").find(line)?.groupValues?.getOrNull(1)?.toIntOrNull()
-                            var j = i + 1
-                            while (j < lines.size && (lines[j].isBlank() || lines[j].startsWith("#"))) j++
-                            if (j < lines.size) {
-                                val variant = url.toHttpUrlOrNull()?.resolve(lines[j].trim())?.toString()
-                                if (variant != null && seen.add(variant)) {
-                                    callback(
-                                        newExtractorLink(name, "$label ${height ?: 0}p", variant, ExtractorLinkType.M3U8) {
-                                            this.referer = "$mainUrl/"
-                                            this.quality = height ?: 0
-                                            this.headers = playHeaders
-                                        },
-                                    )
-                                    if (height != null) heights.add(height)
-                                    found = true
-                                }
-                            }
-                            i = j
-                        }
-                        i++
+            val variants = mutableListOf<Pair<String, Int>>()
+            val lines = text.lines()
+            var i = 0
+            while (i < lines.size) {
+                val line = lines[i].trim()
+                if (line.startsWith("#EXT-X-STREAM-INF")) {
+                    val height = Regex("""RESOLUTION=\d+x(\d+)""").find(line)?.groupValues?.getOrNull(1)?.toIntOrNull() ?: 0
+                    var j = i + 1
+                    while (j < lines.size && (lines[j].isBlank() || lines[j].startsWith("#"))) j++
+                    if (j < lines.size) {
+                        val variant = url.toHttpUrlOrNull()?.resolve(lines[j].trim())?.toString()
+                        if (variant != null) variants.add(Pair(variant, height))
                     }
+                    i = j
                 }
+                i++
+            }
+
+            callback(
+                newExtractorLink(name, "$label Auto", url, ExtractorLinkType.M3U8) {
+                    this.referer = "$mainUrl/"
+                    this.quality = variants.maxOfOrNull { it.second } ?: 0
+                    this.headers = playHeaders
+                },
+            )
+            found = true
+
+            // When the sound comes as a separate track, a single quality would play without sound,
+            // so the separate qualities are only listed for streams that carry both together
+            val separateAudio = text.contains("TYPE=AUDIO")
+            if (!separateAudio) {
+                for ((variantUrl, height) in variants.distinctBy { it.first }) {
+                    callback(
+                        newExtractorLink(name, "$label ${height}p", variantUrl, ExtractorLinkType.M3U8) {
+                            this.referer = "$mainUrl/"
+                            this.quality = height
+                            this.headers = playHeaders
+                        },
+                    )
+                }
+            }
+        }
+
+        if (masters.isEmpty()) {
+            // No master playlist: use a single playlist, or a plain video file
+            val single = probed.firstOrNull { it.second?.contains("#EXTINF") == true }
+            val mp4 = streams.distinct().firstOrNull { it.substringBefore('?').lowercase().endsWith(".mp4") }
+            if (single != null) {
                 callback(
-                    newExtractorLink(name, "$label Auto", url, ExtractorLinkType.M3U8) {
+                    newExtractorLink(name, "Vidora", single.first, ExtractorLinkType.M3U8) {
                         this.referer = "$mainUrl/"
-                        this.quality = heights.maxOrNull() ?: 0
+                        this.quality = 0
                         this.headers = playHeaders
                     },
                 )
                 found = true
-            } else {
+            } else if (mp4 != null) {
                 callback(
-                    newExtractorLink(name, "$label MP4", url, ExtractorLinkType.VIDEO) {
+                    newExtractorLink(name, "Vidora MP4", mp4, ExtractorLinkType.VIDEO) {
                         this.referer = "$mainUrl/"
                         this.quality = 0
                         this.headers = playHeaders
@@ -374,7 +409,7 @@ class VidoraProvider : MainAPI() {
                             streams.add(url)
                             // Wait a moment for the other qualities, then finish
                             if (settled.compareAndSet(false, true)) {
-                                handler.postDelayed({ latch.countDown() }, 3000)
+                                handler.postDelayed({ latch.countDown() }, 2000)
                             }
                         } else if (path.endsWith(".vtt") || path.endsWith(".srt")) {
                             subs.add(url)
@@ -403,7 +438,7 @@ class VidoraProvider : MainAPI() {
             }
         }
 
-        latch.await(25, TimeUnit.SECONDS)
+        latch.await(22, TimeUnit.SECONDS)
 
         handler.post {
             try {
