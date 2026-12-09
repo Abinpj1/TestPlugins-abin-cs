@@ -10,9 +10,11 @@ class ExamplePlugin : Plugin() {
         val appContext = context.applicationContext
         CinejoyProvider.appContext = appContext
         NepuProvider.appContext = appContext
+        VidoraProvider.appContext = appContext
         registerMainAPI(CinejoyProvider())
         registerMainAPI(NepuProvider())
         registerMainAPI(PornhubProvider())
         registerMainAPI(FlixerProvider())
+        registerMainAPI(VidoraProvider())
     }
 }
