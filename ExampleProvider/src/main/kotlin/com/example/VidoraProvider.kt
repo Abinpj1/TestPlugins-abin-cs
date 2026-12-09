@@ -173,6 +173,7 @@ class VidoraProvider : MainAPI() {
         }.trim()
 
         if (!isTv) {
+            prefetch(embedUrlFor("movie", id, "", ""))
             return newMovieLoadResponse(title, "$type/$id", TvType.Movie, "movie|$id||") {
                 this.posterUrl = poster
                 this.backgroundPosterUrl = backdrop
@@ -210,6 +211,12 @@ class VidoraProvider : MainAPI() {
             }
         }
 
+        // Get episode 1 ready in the background
+        episodes.firstOrNull()?.data?.let { first ->
+            Regex("""tv\|(\d+)\|(\d+)\|(\d+)""").find(first)?.let { fm ->
+                prefetch(embedUrlFor("tv", fm.groupValues[1], fm.groupValues[2], fm.groupValues[3]))
+            }
+        }
         return newTvSeriesLoadResponse(title, "$type/$id", TvType.TvSeries, episodes) {
             this.posterUrl = poster
             this.backgroundPosterUrl = backdrop
@@ -241,17 +248,12 @@ class VidoraProvider : MainAPI() {
         val season = m.groupValues[3].ifBlank { "1" }
         val ep = m.groupValues[4].ifBlank { "1" }
 
-        // Vidora's documented embed addresses
-        val options = "autoplay=true&poster=false&title=false"
-        val embedUrl = if (mediaType == "movie") {
-            "$mainUrl/movie/$id?$options"
-        } else {
-            "$mainUrl/tv/$id/$season/$ep?$options"
-        }
+        val embedUrl = embedUrlFor(mediaType, id, season, ep)
 
-        val streams = java.util.Collections.synchronizedList(mutableListOf<String>())
-        val subs = java.util.Collections.synchronizedList(mutableListOf<String>())
-        withContext(Dispatchers.IO) { captureWithWebView(embedUrl, streams, subs) }
+        // Uses the result from the early start or from memory when there is one
+        val captured = withContext(Dispatchers.IO) { getCaptured(embedUrl) }
+        val streams = captured.streams
+        val subs = captured.subs
 
         var found = false
 
@@ -376,6 +378,60 @@ class VidoraProvider : MainAPI() {
         return found
     }
 
+    // ============================== Early start and memory ==============================
+
+    private class Captured(val time: Long, val streams: List<String>, val subs: List<String>)
+
+    // Vidora's documented embed addresses
+    private fun embedUrlFor(mediaType: String, id: String, season: String, ep: String): String {
+        val options = "autoplay=true&poster=false&title=false"
+        return if (mediaType == "movie") {
+            "$mainUrl/movie/$id?$options"
+        } else {
+            "$mainUrl/tv/$id/${season.ifBlank { "1" }}/${ep.ifBlank { "1" }}?$options"
+        }
+    }
+
+    // Gives the captured addresses: from memory if fresh, from a capture already running, or by capturing now
+    private fun getCaptured(embedUrl: String): Captured {
+        val now = System.currentTimeMillis()
+        cache[embedUrl]?.let { if (now - it.time < CACHE_MS) return it }
+        return runCapture(embedUrl)
+    }
+
+    private fun runCapture(embedUrl: String): Captured {
+        val myLatch = CountDownLatch(1)
+        val running = inflight.putIfAbsent(embedUrl, myLatch)
+        if (running != null) {
+            // Someone already started this one, so wait for it
+            running.await(25, TimeUnit.SECONDS)
+            return cache[embedUrl] ?: Captured(0L, emptyList(), emptyList())
+        }
+        try {
+            val streams = java.util.Collections.synchronizedList(mutableListOf<String>())
+            val subs = java.util.Collections.synchronizedList(mutableListOf<String>())
+            captureWithWebView(embedUrl, streams, subs)
+            val result = Captured(System.currentTimeMillis(), streams.distinct(), subs.distinct())
+            if (result.streams.isNotEmpty()) cache[embedUrl] = result
+            return result
+        } finally {
+            inflight.remove(embedUrl)
+            myLatch.countDown()
+        }
+    }
+
+    // Starts finding the video in the background, so it is ready when play is pressed
+    private fun prefetch(embedUrl: String) {
+        val fresh = cache[embedUrl]?.let { System.currentTimeMillis() - it.time < CACHE_MS } == true
+        if (fresh || inflight.containsKey(embedUrl)) return
+        Thread {
+            try {
+                runCapture(embedUrl)
+            } catch (_: Exception) {
+            }
+        }.start()
+    }
+
     // Opens Vidora's own player page in a hidden browser and notes the video and subtitle addresses it asks for
     @SuppressLint("SetJavaScriptEnabled")
     private fun captureWithWebView(
@@ -397,6 +453,8 @@ class VidoraProvider : MainAPI() {
                 wv.settings.domStorageEnabled = true
                 wv.settings.mediaPlaybackRequiresUserGesture = false
                 wv.settings.userAgentString = USER_AGENT
+                wv.settings.blockNetworkImage = true
+                wv.settings.loadsImagesAutomatically = false
 
                 wv.webViewClient = object : WebViewClient() {
                     override fun shouldInterceptRequest(
@@ -409,7 +467,7 @@ class VidoraProvider : MainAPI() {
                             streams.add(url)
                             // Wait a moment for the other qualities, then finish
                             if (settled.compareAndSet(false, true)) {
-                                handler.postDelayed({ latch.countDown() }, 2000)
+                                handler.postDelayed({ latch.countDown() }, 1500)
                             }
                         } else if (path.endsWith(".vtt") || path.endsWith(".srt")) {
                             subs.add(url)
@@ -428,7 +486,9 @@ class VidoraProvider : MainAPI() {
                             })();
                         """.trimIndent()
                         view?.evaluateJavascript(clickPlay, null)
-                        handler.postDelayed({ view?.evaluateJavascript(clickPlay, null) }, 4000)
+                        for (delay in longArrayOf(1000L, 2000L, 3500L, 5500L, 8000L)) {
+                            handler.postDelayed({ view?.evaluateJavascript(clickPlay, null) }, delay)
+                        }
                     }
                 }
 
@@ -453,6 +513,11 @@ class VidoraProvider : MainAPI() {
         // Set by ExamplePlugin when the plugin loads
         @Volatile
         var appContext: Context? = null
+
+        // Results are kept for a few minutes, because video addresses stop working after a while
+        private const val CACHE_MS = 4 * 60 * 1000L
+        private val cache = java.util.concurrent.ConcurrentHashMap<String, Captured>()
+        private val inflight = java.util.concurrent.ConcurrentHashMap<String, CountDownLatch>()
 
         // If movie lists ever stop loading, replace this with your own free key from themoviedb.org
         private const val TMDB_URL = "https://api.themoviedb.org/3"
