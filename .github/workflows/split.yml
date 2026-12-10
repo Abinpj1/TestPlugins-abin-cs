@@ -1,0 +1,107 @@
+name: Split plugins
+
+# Run this once by hand (Actions tab -> Split plugins -> Run workflow).
+# It turns the single ExampleProvider plugin into five separate plugins.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  split:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          ref: master
+
+      - name: Split into separate plugins
+        run: |
+          set -e
+          SRC=ExampleProvider/src/main/kotlin/com/example
+
+          # Stop early if a file is missing
+          for f in ExampleProvider.kt CinejoyScraper.kt CinejoyHlsServer.kt NepuProvider.kt NepuLocalProxy.kt PornhubProvider.kt FlixerProvider.kt FlixerHlsServer.kt VidoraProvider.kt; do
+          if [ ! -f "$SRC/$f" ]; then
+          echo "Missing file: $SRC/$f"
+          exit 1
+          fi
+          done
+
+          # make_module NAME TYPES DESCRIPTION CONTEXT_LINE
+          make_module() {
+          name="$1"
+          types="$2"
+          desc="$3"
+          ctx="$4"
+          lname=$(echo "$name" | tr 'A-Z' 'a-z')
+          mkdir -p "$name/src/main/kotlin/com/example"
+
+          cat > "$name/build.gradle.kts" <<EOF2
+          // use an integer for version numbers
+          version = 1
+
+          cloudstream {
+              description = "$desc"
+              authors = listOf("Abinpj1")
+              status = 1
+              tvTypes = listOf($types)
+              requiresResources = false
+              language = "en"
+          }
+
+          android {
+              namespace = "com.example.$lname"
+          }
+          EOF2
+
+          cat > "$name/src/main/AndroidManifest.xml" <<EOF2
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android" />
+          EOF2
+
+          cat > "$name/src/main/kotlin/com/example/${name}Plugin.kt" <<EOF2
+          package com.example
+
+          import android.content.Context
+          import com.lagradost.cloudstream3.plugins.CloudstreamPlugin
+          import com.lagradost.cloudstream3.plugins.Plugin
+
+          @CloudstreamPlugin
+          class ${name}Plugin : Plugin() {
+              override fun load(context: Context) {
+          $ctx
+                  registerMainAPI(${name}Provider())
+              }
+          }
+          EOF2
+          }
+
+          make_module Cinejoy '"Movie", "TvSeries"' "Cinejoy movies and series" "        CinejoyProvider.appContext = context.applicationContext"
+          make_module Nepu '"Movie", "TvSeries"' "Nepu movies and series" "        NepuProvider.appContext = context.applicationContext"
+          make_module Pornhub '"NSFW"' "Pornhub videos" ""
+          make_module Flixer '"Movie", "TvSeries"' "Flixer movies and series" ""
+          make_module Vidora '"Movie", "TvSeries"' "Vidora movies and series" "        VidoraProvider.appContext = context.applicationContext"
+
+          D=com/example
+          git mv "$SRC/ExampleProvider.kt" "Cinejoy/src/main/kotlin/$D/CinejoyProvider.kt"
+          git mv "$SRC/CinejoyScraper.kt" "Cinejoy/src/main/kotlin/$D/CinejoyScraper.kt"
+          git mv "$SRC/CinejoyHlsServer.kt" "Cinejoy/src/main/kotlin/$D/CinejoyHlsServer.kt"
+          git mv "$SRC/NepuProvider.kt" "Nepu/src/main/kotlin/$D/NepuProvider.kt"
+          git mv "$SRC/NepuLocalProxy.kt" "Nepu/src/main/kotlin/$D/NepuLocalProxy.kt"
+          git mv "$SRC/PornhubProvider.kt" "Pornhub/src/main/kotlin/$D/PornhubProvider.kt"
+          git mv "$SRC/FlixerProvider.kt" "Flixer/src/main/kotlin/$D/FlixerProvider.kt"
+          git mv "$SRC/FlixerHlsServer.kt" "Flixer/src/main/kotlin/$D/FlixerHlsServer.kt"
+          git mv "$SRC/VidoraProvider.kt" "Vidora/src/main/kotlin/$D/VidoraProvider.kt"
+
+          # The old bundled plugin is no longer needed
+          git rm -r -q ExampleProvider
+
+          git add -A
+          git config user.name "github-actions"
+          git config user.email "actions@github.com"
+          git commit -m "Split into separate plugins"
+          git push
+
