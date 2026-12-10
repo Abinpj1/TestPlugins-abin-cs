@@ -1,0 +1,15 @@
+// use an integer for version numbers
+version = 1
+
+cloudstream {
+    description = "Vidora movies and series"
+    authors = listOf("Abinpj1")
+    status = 1
+    tvTypes = listOf("Movie", "TvSeries")
+    requiresResources = false
+    language = "en"
+}
+
+android {
+    namespace = "com.example.vidora"
+}
