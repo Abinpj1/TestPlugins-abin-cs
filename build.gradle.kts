@@ -81,6 +81,9 @@ subprojects {
         implementation("com.github.Blatzar:NiceHttp:0.4.11") // HTTP Lib
         implementation("org.jsoup:jsoup:1.18.3") // HTML Parser
 
+        // Coroutines (async, withContext). The app already has it, this is only for compiling
+        implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.8.1")
+
         // IMPORTANT: Do not bump Jackson above 2.13.1, as newer versions will
         // break compatibility on older Android devices.
         implementation("com.fasterxml.jackson.module:jackson-module-kotlin:2.13.1") // JSON Parser
