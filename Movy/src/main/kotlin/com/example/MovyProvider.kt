@@ -37,6 +37,7 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.withContext
+import okhttp3.Headers
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import org.json.JSONObject
 import java.net.URLEncoder
@@ -59,6 +60,9 @@ class MovyProvider : MainAPI() {
     override var lang = "en"
     // Vidy is the documented embed player that Movy uses: /movie/TMDBid and /tv/TMDBid/season/episode
     private val embedBase = "https://www.vidy.st"
+
+    // Small helper on the phone that lets one quality play together with its sound
+    private val hlsServer by lazy { MovyHlsServer(app.baseClient) }
 
     override val hasMainPage = true
     override val supportedTypes = setOf(TvType.Movie, TvType.TvSeries)
@@ -304,7 +308,7 @@ class MovyProvider : MainAPI() {
         for ((url, text) in masters) {
             if (text == null || !seenMasters.add(url)) continue
             index++
-            val label = if (index == 1) "Vidora" else "Vidora $index"
+            val label = if (index == 1) "Movy" else "Movy $index"
 
             val variants = mutableListOf<Pair<String, Int>>()
             val lines = text.lines()
@@ -341,7 +345,24 @@ class MovyProvider : MainAPI() {
             // When the sound comes as a separate track, a single quality would play without sound,
             // so the separate qualities are only listed for streams that carry both together
             val separateAudio = text.contains("TYPE=AUDIO")
-            if (!separateAudio) {
+            if (separateAudio) {
+                // Each quality is played through the helper, which keeps the sound track with it
+                val okHeaders = Headers.Builder().apply {
+                    useHeaders.forEach { (k, v) -> set(k, v) }
+                }.build()
+                for (height in variants.map { it.second }.filter { it > 0 }.distinct().sortedDescending()) {
+                    callback(
+                        newExtractorLink(
+                            name,
+                            "$label ${height}p",
+                            hlsServer.proxyMasterUrl(url, okHeaders, height.toString()),
+                            ExtractorLinkType.M3U8,
+                        ) {
+                            this.quality = height
+                        },
+                    )
+                }
+            } else {
                 for ((variantUrl, height) in variants.distinctBy { it.first }) {
                     callback(
                         newExtractorLink(name, "$label ${height}p", variantUrl, ExtractorLinkType.M3U8) {
@@ -360,7 +381,7 @@ class MovyProvider : MainAPI() {
             val mp4 = streams.distinct().firstOrNull { it.substringBefore('?').lowercase().endsWith(".mp4") }
             if (single != null) {
                 callback(
-                    newExtractorLink(name, "Vidora", single.first, ExtractorLinkType.M3U8) {
+                    newExtractorLink(name, "Movy", single.first, ExtractorLinkType.M3U8) {
                         this.referer = "$embedBase/"
                         this.quality = 0
                         this.headers = playHeaders
@@ -369,7 +390,7 @@ class MovyProvider : MainAPI() {
                 found = true
             } else if (mp4 != null) {
                 callback(
-                    newExtractorLink(name, "Vidora MP4", mp4, ExtractorLinkType.VIDEO) {
+                    newExtractorLink(name, "Movy MP4", mp4, ExtractorLinkType.VIDEO) {
                         this.referer = "$embedBase/"
                         this.quality = 0
                         this.headers = playHeaders
@@ -461,7 +482,7 @@ class MovyProvider : MainAPI() {
 
     private class Captured(val time: Long, val streams: List<String>, val subs: List<String>)
 
-    // Vidora's documented embed addresses
+    // Vidy's documented embed addresses
     private fun embedUrlFor(mediaType: String, id: String, season: String, ep: String): String {
         val options = "autoplay=true"
         return if (mediaType == "movie") {
@@ -511,7 +532,7 @@ class MovyProvider : MainAPI() {
         }.start()
     }
 
-    // Opens Vidora's own player page in a hidden browser and notes the video and subtitle addresses it asks for
+    // Opens the Vidy player page in a hidden browser and notes the video and subtitle addresses it asks for
     @SuppressLint("SetJavaScriptEnabled")
     private fun captureWithWebView(
         pageUrl: String,
