@@ -31,7 +31,11 @@ import com.lagradost.cloudstream3.utils.ExtractorLinkType
 import com.lagradost.cloudstream3.utils.loadExtractor
 import com.lagradost.cloudstream3.utils.newExtractorLink
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.Headers
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import org.json.JSONObject
@@ -321,8 +325,15 @@ class NepuProvider : MainAPI() {
     ): Boolean {
         val pageUrl = absUrl(data)
 
-        // 1. Fast way: ask the site directly
-        if (extractFromPage(pageUrl, subtitleCallback, callback)) return true
+        // 1. Fast way: ask the site directly. Every server is asked at the same time, with a time limit,
+        //    and links are handed over as soon as each one is ready.
+        var emittedAny = false
+        val trackedCallback: (ExtractorLink) -> Unit = {
+            emittedAny = true
+            callback(it)
+        }
+        val direct = withTimeoutOrNull(14000L) { extractFromPage(pageUrl, subtitleCallback, trackedCallback) } ?: false
+        if (direct || emittedAny) return true
 
         // 2. Slow way: open the page in a hidden browser and catch the video address
         val captured = withContext(Dispatchers.IO) { extractVideoUrlsViaWebView(pageUrl) }
@@ -418,9 +429,80 @@ class NepuProvider : MainAPI() {
 
         lastDebug += " embeds=${embedIds.size}"
 
-        for (embedId in embedIds) {
-            try {
-                val body = app.post(
+        // Ask every server at the same time (each one gets at most 9 seconds)
+        val resolved = coroutineScope {
+            embedIds.map { embedId ->
+                async(Dispatchers.IO) {
+                    withTimeoutOrNull(9000L) {
+                        try {
+                            resolveEmbed(embedId, pageUrl, response.cookies)
+                        } catch (e: Exception) {
+                            lastDebug += " err=${e.message?.take(40)}"
+                            null
+                        }
+                    }
+                }
+            }.awaitAll()
+        }.filterNotNull()
+
+        for (r in resolved) {
+            r.file?.let { hlsFile = it }
+            r.nonce?.let { playerNonce = it }
+        }
+
+        // Turn every address into links at the same time (each one gets at most 12 seconds)
+        val emitted = coroutineScope {
+            resolved.map { r ->
+                async(Dispatchers.IO) {
+                    withTimeoutOrNull(12000L) {
+                        try {
+                            emitUrl(r.servedUrl, pageUrl, subtitleCallback, callback)
+                        } catch (e: Exception) {
+                            false
+                        }
+                    } ?: false
+                }
+            }.awaitAll()
+        }
+        if (emitted.any { it }) found = true
+
+        // Players placed directly in the page. Only looked at when the servers gave nothing,
+        // because pages also hold adverts, and checking those is slow.
+        if (!found) {
+            val iframes = document.select("div#player iframe, .embed-code iframe, div.source-box iframe, .player-iframe, iframe[src*='embed'], iframe")
+            lastDebug += " iframes=${iframes.size}"
+            val iframeUrls = iframes.mapNotNull { iframe ->
+                val rawSrc = iframe.attr("src").ifEmpty { iframe.attr("data-src") }
+                if (rawSrc.isNotBlank() && !rawSrc.contains("index.html") && !rawSrc.startsWith("about:") && !rawSrc.startsWith("javascript:")) {
+                    absUrl(rawSrc)
+                } else {
+                    null
+                }
+            }.distinct().take(4)
+            val results = coroutineScope {
+                iframeUrls.map { src ->
+                    async(Dispatchers.IO) {
+                        withTimeoutOrNull(10000L) {
+                            try {
+                                emitUrl(src, src, subtitleCallback, callback)
+                            } catch (e: Exception) {
+                                false
+                            }
+                        } ?: false
+                    }
+                }.awaitAll()
+            }
+            if (results.any { it }) found = true
+        }
+
+        return found
+    }
+
+    private class EmbedResult(val servedUrl: String, val file: String?, val nonce: String?)
+
+    // Asks one server for its video address
+    private suspend fun resolveEmbed(embedId: String, pageUrl: String, cookies: Map<String, String>): EmbedResult? {
+        val body = app.post(
                     "$mainUrl/ajax/embed",
                     data = mapOf("id" to embedId),
                     headers = mapOf(
@@ -428,7 +510,7 @@ class NepuProvider : MainAPI() {
                         "Referer" to pageUrl,
                         "Origin" to mainUrl,
                     ),
-                    cookies = response.cookies,
+                    cookies = cookies,
                     interceptor = cfKiller,
                 ).text
 
@@ -457,35 +539,13 @@ class NepuProvider : MainAPI() {
                         ?: embedDoc.selectFirst("video source")?.attr("src")
                 }
 
-                if (!rawServedUrl.isNullOrEmpty()) {
-                    val cleanUrl = rawServedUrl.replace("\\u0026", "&").replace("\\/", "/").trim()
-                    val servedUrl = absUrl(cleanUrl)
+                if (rawServedUrl.isNullOrEmpty()) return null
 
-                    Regex("""var hlsFileName\s*=\s*"([^"]+)"""").find(body)?.let { hlsFile = it.groupValues[1] }
-                    Regex("""var playerNonce\s*=\s*"([^"]+)"""").find(body)?.let { playerNonce = it.groupValues[1] }
-
-                    if (emitUrl(servedUrl, pageUrl, subtitleCallback, callback)) found = true
-                }
-            } catch (e: Exception) {
-                lastDebug += " err=${e.message?.take(40)}"
-            }
-        }
-
-        // Players placed directly in the page
-        val iframes = document.select("div#player iframe, .embed-code iframe, div.source-box iframe, .player-iframe, iframe[src*='embed'], iframe")
-        lastDebug += " iframes=${iframes.size}"
-        for (iframe in iframes) {
-            val rawSrc = iframe.attr("src").ifEmpty { iframe.attr("data-src") }
-            if (rawSrc.isNotBlank() && !rawSrc.contains("index.html") && !rawSrc.startsWith("about:") && !rawSrc.startsWith("javascript:")) {
-                val src = absUrl(rawSrc)
-                try {
-                    if (emitUrl(src, src, subtitleCallback, callback)) found = true
-                } catch (_: Exception) {
-                }
-            }
-        }
-
-        return found
+        val cleanUrl = rawServedUrl.replace("\\u0026", "&").replace("\\/", "/").trim()
+        val servedUrl = absUrl(cleanUrl)
+        val file = Regex("""var hlsFileName\s*=\s*"([^"]+)"""").find(body)?.groupValues?.get(1)
+        val nonce = Regex("""var playerNonce\s*=\s*"([^"]+)"""").find(body)?.groupValues?.get(1)
+        return EmbedResult(servedUrl, file, nonce)
     }
 
     private val videoUrlPatterns = listOf(
@@ -643,7 +703,7 @@ class NepuProvider : MainAPI() {
                             if (capturedUrls.isNotEmpty()) {
                                 latch.countDown()
                             } else {
-                                handler.postDelayed({ latch.countDown() }, 8000)
+                                handler.postDelayed({ latch.countDown() }, 3500)
                             }
                         }
                     }
@@ -655,7 +715,7 @@ class NepuProvider : MainAPI() {
             }
         }
 
-        latch.await(20, TimeUnit.SECONDS)
+        latch.await(14, TimeUnit.SECONDS)
 
         handler.post {
             try {
